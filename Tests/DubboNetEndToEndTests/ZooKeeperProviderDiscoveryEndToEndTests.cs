@@ -15,10 +15,13 @@
  * limitations under the License.
  */
 
+using DubboNet.Clients;
 using DubboNet.Clients.RegistryClient;
 using DubboNet.Registry;
 using DubboNet.Testing;
 using org.apache.zookeeper;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Xunit;
 
@@ -139,6 +142,54 @@ public sealed class ZooKeeperProviderDiscoveryEndToEndTests
                 catch (KeeperException.NoNodeException) { }
             }
         }
+    }
+
+    [EndToEndTheory]
+    [InlineData("com.example.ReleasedClient")]
+    public async Task Shared_session_missing_path_watch_does_not_retain_disposed_client(string service)
+    {
+        string address = EndToEndTestCatalog.GetRegistryAddress(EndToEndTestCatalog.ZooKeeper);
+        string root = "/dubbonet-watch-lifetime-" + Guid.NewGuid().ToString("N");
+        using var keeper = new DubboClient(address, LifetimeConfiguration(root));
+        Assert.False(await keeper.ReflushProviderAsync(service));
+        var connectionField = typeof(DubboClient).GetField("_innerMyZookeeper",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var sharedConnection = (MyZookeeper)connectionField.GetValue(keeper)!;
+        ZooKeeper session = sharedConnection.zooKeeper;
+        Assert.NotNull(session);
+
+        WeakReference released = CreateDisposedClientWithMissingPathWatch(
+            address, root, service, sharedConnection, connectionField);
+        for (int attempt = 0; attempt < 5 && released.IsAlive; attempt++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+
+        Assert.False(released.IsAlive);
+        // The shared SDK and its outstanding one-shot watches remain alive throughout
+        // collection. Reusing the same session also proves disposal did not close it.
+        Assert.False(await keeper.ReflushProviderAsync(service));
+        Assert.True(sharedConnection.IsConnected);
+        Assert.Same(session, sharedConnection.zooKeeper);
+    }
+
+    private static DubboClient.DubboClientConf LifetimeConfiguration(string root) => new()
+    {
+        DubboRootPath = root,
+        MetadataRootPath = root,
+        ProviderDiscoveryMaxAttempts = 1
+    };
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CreateDisposedClientWithMissingPathWatch(
+        string address, string root, string service, MyZookeeper sharedConnection, FieldInfo connectionField)
+    {
+        using var client = new DubboClient(address, LifetimeConfiguration(root));
+        Assert.Same(sharedConnection, connectionField.GetValue(client));
+        Assert.False(client.ReflushProviderAsync(service).GetAwaiter().GetResult());
+        return new WeakReference(client);
     }
 
     [Fact]
