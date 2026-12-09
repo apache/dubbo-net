@@ -145,6 +145,140 @@ public sealed class ZooKeeperProviderDiscoveryEndToEndTests
     }
 
     [EndToEndTheory]
+    [InlineData(20880, 20881)]
+    public async Task Expired_session_restores_watches_for_available_and_empty_services(
+        int initialPort, int replacementPort)
+    {
+        string address = EndToEndTestCatalog.GetRegistryAddress(EndToEndTestCatalog.ZooKeeper);
+        string root = "/dubbonet-session-recovery-" + Guid.NewGuid().ToString("N");
+        string[] services = { "com.example.AvailableService", "com.example.EmptyService" };
+        await using var publisher = new MyZookeeper(address);
+        Assert.True(await publisher.ConnectZooKeeperAsync());
+        ZooKeeper writer = publisher.zooKeeper;
+        var createdPaths = new List<string>();
+
+        async Task CreateAsync(string path)
+        {
+            await writer.createAsync(path, Array.Empty<byte>(), ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                CreateMode.PERSISTENT);
+            createdPaths.Add(path);
+        }
+
+        string ProviderPath(string service, int port) => root + "/" + service + "/providers/"
+            + Uri.EscapeDataString($"dubbo://127.0.0.1:{port}/{service}?application=session-recovery");
+
+        try
+        {
+            await CreateAsync(root);
+            foreach (string service in services)
+            {
+                await CreateAsync(root + "/" + service);
+                await CreateAsync(root + "/" + service + "/providers");
+                await CreateAsync(ProviderPath(service, initialPort));
+            }
+
+            using var client = new DubboClient(address, LifetimeConfiguration(root));
+            foreach (string service in services)
+                Assert.True(await client.ReflushProviderAsync(service));
+            var connection = (MyZookeeper)typeof(DubboClient).GetField("_innerMyZookeeper",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+            var drivers = (DubboDriverCollection)typeof(DubboClient).GetField("_dubboDriverCollection",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+            // Observe the cache populated by production callbacks. Reading this cache
+            // cannot reconnect, refresh discovery, or reinstall a missing watch.
+            int[] Ports(string service) => drivers.Cast<DubboServiceDriver>()
+                .Single(driver => driver.ServiceName == service).InnerActuatorSuites.Values
+                .Select(endpoint => endpoint.EndPoint.Port).OrderBy(port => port).ToArray();
+
+            await writer.deleteAsync(ProviderPath(services[1], initialPort));
+            await EventuallyAsync(() => Ports(services[1]).Length == 0,
+                "The second service must retain an empty driver before session expiration.");
+            ZooKeeper originalSession = connection.zooKeeper;
+            long originalSessionId = originalSession.getSessionId();
+            var expired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void ObserveExpiration(WatchedEvent change)
+            {
+                if (change.getState() == Watcher.Event.KeeperState.Expired)
+                    expired.TrySetResult(true);
+            }
+
+            connection.ConnectionStateChanged += ObserveExpiration;
+            try
+            {
+                // Reattach to the existing session and close it on the server. The
+                // original SDK must receive a real Expired response on reconnect.
+                var takeoverWatcher = new ConnectedWatcher();
+                var takeover = new ZooKeeper(address, originalSession.getSessionTimeout(), takeoverWatcher,
+                    originalSessionId, originalSession.getSessionPasswd(), false);
+                try
+                {
+                    await takeoverWatcher.Connected.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    Assert.Equal(originalSessionId, takeover.getSessionId());
+                }
+                finally
+                {
+                    await takeover.closeAsync();
+                }
+
+                await expired.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                await EventuallyAsync(() => connection.IsConnected
+                    && !ReferenceEquals(originalSession, connection.zooKeeper)
+                    && connection.zooKeeper.getSessionId() != originalSessionId,
+                    "Session expiration must establish a new connected session.");
+
+                // No client calls after expiration: both services must receive new
+                // providers through automatically restored watches, including the
+                // service whose provider list was empty when the session expired.
+                foreach (string service in services)
+                    await CreateAsync(ProviderPath(service, replacementPort));
+                await EventuallyAsync(() => Ports(services[0]).SequenceEqual(new[] { initialPort, replacementPort })
+                    && Ports(services[1]).SequenceEqual(new[] { replacementPort }),
+                    "The replacement session must discover changes for both services.");
+
+                // A second change verifies that recovery also rearms one-shot watches.
+                await writer.deleteAsync(ProviderPath(services[0], initialPort));
+                await writer.deleteAsync(ProviderPath(services[1], replacementPort));
+                await EventuallyAsync(() => Ports(services[0]).SequenceEqual(new[] { replacementPort })
+                    && Ports(services[1]).Length == 0,
+                    "Both restored watches must continue delivering subsequent changes.");
+            }
+            finally
+            {
+                connection.ConnectionStateChanged -= ObserveExpiration;
+            }
+        }
+        finally
+        {
+            foreach (string path in createdPaths.AsEnumerable().Reverse().Distinct())
+            {
+                try { await writer.deleteAsync(path); }
+                catch (KeeperException.NoNodeException) { }
+            }
+        }
+    }
+
+    private static async Task EventuallyAsync(Func<bool> condition, string failureMessage)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (!condition() && !timeout.IsCancellationRequested)
+            await Task.Delay(50);
+        Assert.True(condition(), failureMessage);
+    }
+
+    private sealed class ConnectedWatcher : Watcher
+    {
+        internal readonly TaskCompletionSource<bool> Connected =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override Task process(WatchedEvent change)
+        {
+            if (change.getState() == Event.KeeperState.SyncConnected)
+                Connected.TrySetResult(true);
+            return Task.CompletedTask;
+        }
+    }
+
+    [EndToEndTheory]
     [InlineData("com.example.ReleasedClient")]
     public async Task Shared_session_missing_path_watch_does_not_retain_disposed_client(string service)
     {

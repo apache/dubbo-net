@@ -85,23 +85,11 @@ namespace DubboNet.Clients
             //注册中心连接失效（连接断开，现在网络恢复了，不过已经超时之前的连接实例不能使用了，要重置）
             else if (@event.getState() == Event.KeeperState.Expired && @event.get_Type() == Event.EventType.None)
             {
-                if (InnerDubboClient.InnerRegistryState == RegistryState.TryConnect)
-                {
-                    //如果在TryConnect状态，至少等待一个时间片，避免重复ReLoadDubboDriverCollection
-                    await Task.Delay(2000);
-                }
-                if (InnerDubboClient.InnerRegistryState == RegistryState.LostConnect || InnerDubboClient.InnerRegistryState == RegistryState.DisConnect)
-                {
-                    await StartConnecTaskAsync(0);
-                }
-                else if (InnerDubboClient.InnerRegistryState == RegistryState.Connected)
-                {
-                    MyLogger.LogInfo($"[DubboClientZookeeperWatcher] Expired , and Connected by other task");
-                }
-                else
-                {
-                    MyLogger.LogError($"[DubboClientZookeeperWatcher] Expired ,deal event fial InnerDubboClient.InnerRegistryState is {InnerDubboClient.InnerRegistryState}");
-                }
+                // A preceding Disconnected callback can mark the old session as
+                // Connected just before Expired arrives. Always ask MyZookeeper
+                // to reconnect: it knows the expired session must be replaced,
+                // and an in-flight connection task is shared by the client.
+                await StartConnecTaskAsync(1000 * 60 * 30);
             }
             else
             {
