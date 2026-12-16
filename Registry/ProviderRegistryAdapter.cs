@@ -232,38 +232,45 @@ namespace DubboNet.Registry
             {
                 return NotifyChangedAsync(@event.getPath());
             }
-            return ForwardConnectionEventAsync(@event);
+
+            // Production readers expose shared session events, so per-operation
+            // watchers must not forward the same state event a second time. Keep
+            // this fallback for readers without a default connection-event source;
+            // it can recover only while a node watch remains registered.
+            return _connectionObserver == null && IsConnectionStateEvent(@event)
+                ? HandleConnectionStateSafelyAsync(@event)
+                : Task.CompletedTask;
         }
 
-        private async Task ForwardConnectionEventAsync(WatchedEvent @event)
+        private async Task HandleConnectionStateAsync(WatchedEvent @event)
         {
-            if (@event.get_Type() == Event.EventType.None
-                && (@event.getState() == Event.KeeperState.Disconnected
-                    || @event.getState() == Event.KeeperState.Expired
-                    || @event.getState() == Event.KeeperState.AuthFailed))
+            if (@event == null || @event.get_Type() != Event.EventType.None)
+                return;
+            if (@event.getState() == Event.KeeperState.Disconnected
+                || @event.getState() == Event.KeeperState.Expired
+                || @event.getState() == Event.KeeperState.AuthFailed)
                 MarkAllWatchesPending();
             await _connectionWatcher.process(@event).ConfigureAwait(false);
-            if (@event.get_Type() != Event.EventType.None
-                || @event.getState() != Event.KeeperState.SyncConnected)
+            if (@event.getState() != Event.KeeperState.SyncConnected)
                 return;
             await RecoverPendingWatchesAsync().ConfigureAwait(false);
         }
 
-        private void OnDefaultConnectionEvent(WatchedEvent @event)
+        private static bool IsConnectionStateEvent(WatchedEvent @event)
         {
             if (@event == null || @event.get_Type() != Event.EventType.None)
-                return;
+                return false;
 
-            if (@event.getState() == Event.KeeperState.Disconnected
+            return @event.getState() == Event.KeeperState.Disconnected
                 || @event.getState() == Event.KeeperState.AuthFailed
-                || @event.getState() == Event.KeeperState.Expired)
-            {
-                _ = ForwardConnectionEventSafelyAsync(@event);
-            }
-            else if (@event.getState() == Event.KeeperState.SyncConnected)
-            {
-                _ = ForwardConnectionEventSafelyAsync(@event);
-            }
+                || @event.getState() == Event.KeeperState.Expired
+                || @event.getState() == Event.KeeperState.SyncConnected;
+        }
+
+        private void OnDefaultConnectionEvent(WatchedEvent @event)
+        {
+            if (IsConnectionStateEvent(@event))
+                _ = HandleConnectionStateSafelyAsync(@event);
         }
 
         private void MarkAllWatchesPending()
@@ -278,11 +285,11 @@ namespace DubboNet.Registry
             }
         }
 
-        private async Task ForwardConnectionEventSafelyAsync(WatchedEvent @event)
+        private async Task HandleConnectionStateSafelyAsync(WatchedEvent @event)
         {
             try
             {
-                await ForwardConnectionEventAsync(@event).ConfigureAwait(false);
+                await HandleConnectionStateAsync(@event).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
