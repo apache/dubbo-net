@@ -95,6 +95,35 @@ public sealed class ZooKeeperWatchRecoveryTest
     }
 
     [Fact]
+    public async Task SyncConnectedRefreshesEachPendingServiceOnceAcrossBothWatcherRoutes()
+    {
+        const string secondService = "demo.OtherService";
+        var backend = new MultiServiceZooKeeper();
+        var connectionWatcher = new ConnectionWatcher();
+        var refreshes = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        using var registry = new ZooKeeperProviderRegistry(
+            backend, "/dubbo/", connectionWatcher, () => { });
+
+        foreach (string service in new[] { Service, secondService })
+        {
+            ProviderRegistrySnapshot snapshot = await registry.GetSnapshotAsync(service, change =>
+            {
+                refreshes.AddOrUpdate(change.ServiceName, 1, (_, count) => count + 1);
+                return Task.CompletedTask;
+            });
+            Assert.Equal(ProviderRegistrySnapshotState.Available, snapshot.State);
+        }
+
+        backend.NotifyState(Watcher.Event.KeeperState.Disconnected);
+        backend.NotifyState(Watcher.Event.KeeperState.SyncConnected);
+        await backend.NotifyNodeWatchersOfConnectionStateAsync(Watcher.Event.KeeperState.SyncConnected);
+
+        Assert.Equal(1, refreshes[Service]);
+        Assert.Equal(1, refreshes[secondService]);
+        Assert.Equal(2, connectionWatcher.Events);
+    }
+
+    [Fact]
     public async Task RecoveryCallbackDoesNotReenterTheSharedLookup()
     {
         var backend = new OneShotZooKeeper();
@@ -234,6 +263,40 @@ public sealed class ZooKeeperWatchRecoveryTest
     {
         internal int Events { get; private set; }
         public override Task process(WatchedEvent @event) { Events++; return Task.CompletedTask; }
+    }
+
+    private sealed class MultiServiceZooKeeper : IProviderZooKeeper, IProviderZooKeeperConnectionEvents
+    {
+        private readonly Dictionary<string, Watcher> _nodeWatchers = new(StringComparer.Ordinal);
+
+        public bool IsConnected => true;
+        public event Action<WatchedEvent>? ConnectionStateChanged;
+
+        public Task<Stat> ExistsAsync(string path, int retryTime, Watcher? watcher = null)
+        {
+            Assert.Equal(0, retryTime);
+            return Task.FromResult(new Stat(1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 11));
+        }
+
+        public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher)
+        {
+            Assert.Equal(0, retryTime);
+            _nodeWatchers[path] = watcher;
+            IReadOnlyList<string> children = new[]
+            {
+                Uri.EscapeDataString("tri://127.0.0.1:12345/demo.Service?group=demo&version=1.0.0")
+            };
+            return Task.FromResult(children);
+        }
+
+        internal void NotifyState(Watcher.Event.KeeperState state) =>
+            ConnectionStateChanged?.Invoke(Event(Watcher.Event.EventType.None, null, state));
+
+        internal async Task NotifyNodeWatchersOfConnectionStateAsync(Watcher.Event.KeeperState state)
+        {
+            foreach (Watcher watcher in _nodeWatchers.Values.Distinct())
+                await watcher.process(Event(Watcher.Event.EventType.None, null, state));
+        }
     }
 
     private sealed class OneShotZooKeeper : IProviderZooKeeper, IProviderZooKeeperConnectionEvents
