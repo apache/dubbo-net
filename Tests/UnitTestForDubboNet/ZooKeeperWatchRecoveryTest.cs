@@ -18,6 +18,7 @@
 using DubboNet.Registry;
 using org.apache.zookeeper;
 using org.apache.zookeeper.data;
+using System.Collections.Concurrent;
 
 namespace UnitTestForDubboNet;
 
