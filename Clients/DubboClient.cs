@@ -120,6 +120,15 @@ namespace DubboNet.Clients
             /// EN: Registry location; when omitted, ZooKeeper uses <c>/dubbo/</c> and Nacos Naming uses <c>DEFAULT_GROUP</c>.
             /// </summary>
             public string DubboRootPath { get; set; } = null;
+            /// <summary>单次发现最多读取次数，含首次；默认 3。EN: Maximum reads per discovery, including the first; defaults to 3.</summary>
+            public int ProviderDiscoveryMaxAttempts { get; set; } = 3;
+            /// <summary>首次重试退避；默认 100 毫秒。EN: Initial retry backoff; defaults to 100 milliseconds.</summary>
+            public TimeSpan ProviderDiscoveryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(100);
+            /// <summary>指数退避基准上限；抖动前默认 2 秒。EN: Exponential backoff cap before jitter; defaults to 2 seconds.</summary>
+            public TimeSpan ProviderDiscoveryMaxDelay { get; set; } = TimeSpan.FromSeconds(2);
+            /// <summary>退避抖动比例，范围 0 到 1；默认 ±20%。EN: Backoff jitter ratio, from 0 to 1; defaults to ±20%.</summary>
+            public double ProviderDiscoveryJitterRatio { get; set; } = 0.2;
+
             /// <summary>
             /// Dubbo 元数据中心地址；支持 ZooKeeper 与以 <c>nacos://</c> 开头的 Nacos 地址。未填写时复用服务注册中心连接。
             /// EN: Dubbo metadata-center address. ZooKeeper and <c>nacos://</c> Nacos addresses are supported; when omitted, the service registry is reused.
@@ -239,7 +248,22 @@ namespace DubboNet.Clients
 
         private readonly ProviderDiscovery _providerDiscovery;
 
-        private volatile bool _isInReLoadDubboDriverCollectionTask = false;
+        private const int MaxDiscoveryAttempts = 3;
+        private int _isInReLoadDubboDriverCollectionTask;
+        // Only overlapping discovery/application operations need a shared watermark.
+        private sealed class ProviderSnapshotApplication
+        {
+            internal long LatestSequence;
+            internal int Readers;
+        }
+
+        private readonly Dictionary<string, ProviderSnapshotApplication> _providerSnapshotSequences =
+            new Dictionary<string, ProviderSnapshotApplication>(StringComparer.Ordinal);
+        // Metadata creates its cache entry before resolving providers. This marker
+        // protects that acquisition window without evaluating a shared Lazy under
+        // the application/cleanup lock.
+        private readonly Dictionary<string, int> _metadataProviderLookups =
+            new Dictionary<string, int>(StringComparer.Ordinal);
 
         internal bool IsDisposed => Volatile.Read(ref _disposeStarted) != 0;
         private int _disposeStarted;
@@ -390,6 +414,12 @@ namespace DubboNet.Clients
             _tripleWireMode = dubboClientConf.TripleWireMode;
             _tripleMaxMessageBytes = dubboClientConf.TripleMaxMessageBytes;
 
+            // Validate retry configuration before acquiring shared registry references.
+            var providerRetryPolicy = new ProviderRegistryRetryPolicy(
+                dubboClientConf.ProviderDiscoveryMaxAttempts,
+                dubboClientConf.ProviderDiscoveryBaseDelay,
+                dubboClientConf.ProviderDiscoveryMaxDelay,
+                jitterRatio: dubboClientConf.ProviderDiscoveryJitterRatio);
             if (_registryUsesNacos)
             {
                 _innerMyNacos = DubboClientMultiMyNacosStorage.GetMyNacos(registryCoonectString);
@@ -432,13 +462,13 @@ namespace DubboNet.Clients
             }
             _providerDiscovery = new ProviderDiscovery(
                 _innerMyZookeeper, _innerMyNacos, DubboRootPath,
-                _dubboClientZookeeperWatcher, HandleNacosProviderChangedAsync,
+                _dubboClientZookeeperWatcher, HandleProviderRegistryChangedAsync,
                 () =>
                 {
                     if (InnerRegistryState == RegistryState.LostConnect
                         || InnerRegistryState == RegistryState.DisConnect)
                         _ = ReLoadDubboDriverCollection();
-                });
+                }, providerRetryPolicy, ReleaseUnusedProviderSubscription);
             _dubboDriverCollection = new DubboDriverCollection(_retainDubboActuatorSuiteCollection, new DubboDriverCollection.DubboDriverCollectionConf()
             {
                 DefaultServiceName = DefaultServiceName,
@@ -453,6 +483,7 @@ namespace DubboNet.Clients
                 NowLoadBalanceMode = NowLoadBalanceMode
             });
 
+            _dubboDriverCollection.ServiceRemoved += ReleaseUnusedProviderSubscription;
             _consumerRegistration = ConsumerRegistrationConfiguration.CreateLease(
                 _innerMyZookeeper, _innerMyNacos, DubboRootPath);
 
@@ -901,112 +932,99 @@ namespace DubboNet.Clients
                     nowServiceName,
                     nowFuncName,
                     invocation).WaitAsync(cancellationToken).ConfigureAwait(false);
-            AvailableDubboActuatorInfo availableDubboActuatorInfo =
-                _dubboDriverCollection.GetDubboActuatorSuite(
-                    nowServiceName,
-                    NowLoadBalanceMode,
-                    req,
-                    requiredProtocol,
-                    invocation,
-                    reserve: true);
-            //获取到可用的DubboActuatorSuite
-            if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.GetDubboActuatorSuite)
+            int discoveryAttempts = 0;
+            while (true)
             {
-                return await availableDubboActuatorInfo.Invocation.InvokeAsync(() =>
+                cancellationToken.ThrowIfCancellationRequested();
+                AvailableDubboActuatorInfo availableDubboActuatorInfo =
+                    _dubboDriverCollection.GetDubboActuatorSuite(
+                        nowServiceName,
+                        NowLoadBalanceMode,
+                        req,
+                        requiredProtocol,
+                        invocation,
+                        reserve: true);
+                //获取到可用的DubboActuatorSuite
+                if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.GetDubboActuatorSuite)
                 {
-                    if (availableDubboActuatorInfo.AvailableDubboActuatorSuite is IDubboGenericInvocationActuator genericInvocationSuite)
-                        return genericInvocationSuite.SendQuery(invocation, cancellationToken);
-                    return availableDubboActuatorInfo.AvailableDubboActuatorSuite.SendQuery(
-                        nowServiceName + availableDubboActuatorInfo.AvailableDubboActuatorSuite.ServiceFuncSpit + nowFuncName,
-                        SerializeLegacyArguments(invocation.Arguments, availableDubboActuatorInfo.AvailableDubboActuatorSuite.ProtocolType));
-                }).WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            //没有_dubboDriverCollection没有目标服务，尝试添加服务节点 （新的ServiceName都会通过这里将节点添加进来）
-            else if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoDubboServiceDriver)
-            {
-                DubboServiceEndPointInfos serviceEndPointsInfo = await DiscoverProvidersAsync(nowServiceName)
-                    .WaitAsync(cancellationToken).ConfigureAwait(false);
-                if (serviceEndPointsInfo.ErrorInfo != null)
+                    return await availableDubboActuatorInfo.Invocation.InvokeAsync(() =>
+                    {
+                        if (availableDubboActuatorInfo.AvailableDubboActuatorSuite is IDubboGenericInvocationActuator genericInvocationSuite)
+                            return genericInvocationSuite.SendQuery(invocation, cancellationToken);
+                        return availableDubboActuatorInfo.AvailableDubboActuatorSuite.SendQuery(
+                            nowServiceName + availableDubboActuatorInfo.AvailableDubboActuatorSuite.ServiceFuncSpit + nowFuncName,
+                            SerializeLegacyArguments(invocation.Arguments, availableDubboActuatorInfo.AvailableDubboActuatorSuite.ProtocolType));
+                    }).WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                // Refresh a missing or empty driver, then select from the latest applied endpoints.
+                else if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoDubboServiceDriver
+                    || availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoActuatorInService)
                 {
-                    string tempErrorMes = $"[SendRequestAsync] GetSeviceProviderEndPoints fail {nowServiceName} -> {serviceEndPointsInfo.ErrorInfo}";
-                    MyLogger.LogWarning(tempErrorMes);
+                    if (discoveryAttempts++ >= MaxDiscoveryAttempts)
+                        return new DubboRequestResult
+                        {
+                            QuerySuccess = false,
+                            ServiceElapsed = -1,
+                            ErrorMeaasge = $"Provider discovery did not stabilize for [{nowServiceName}] after {MaxDiscoveryAttempts} attempts."
+                        };
+                    var discovery = await DiscoverAndApplyProvidersAsync(nowServiceName, cancellationToken)
+                        .ConfigureAwait(false);
+                    ProviderRegistrySnapshot providerSnapshot = discovery.Snapshot;
+                    if (!discovery.Applied || providerSnapshot.State == ProviderRegistrySnapshotState.Available)
+                    {
+                        // Either this read or a newer discovery may expose overload metadata.
+                        // Recheck the protocol constraint before selecting the latest driver.
+                        requiredProtocol = await GetRequiredProtocolAsync(
+                            nowServiceName, nowFuncName, invocation)
+                            .WaitAsync(cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+                    string errorInfo = providerSnapshot.ErrorInfo
+                        ?? $"no provider endpoint in [{nowServiceName}]";
+                    string message = $"[SendRequestAsync] GetSeviceProviderEndPoints fail {nowServiceName} -> {errorInfo}";
+                    MyLogger.LogWarning(message);
+                    return new DubboRequestResult
+                    {
+                        QuerySuccess = false,
+                        ServiceElapsed = -1,
+                        ErrorMeaasge = message
+                    };
+                }
+                //没有获取到可用的DubboActuatorSuite，因为没有可用的DubboActuatorSuite（比如配置的资源耗尽）
+                else if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoAvailableActuator)
+                {
+                    if (_tripleWireMode == TripleWireMode.Hessian2Wrapper)
+                        return new DubboRequestResult { QuerySuccess = false, ServiceElapsed = -1,
+                            ErrorMeaasge = $"Binary Triple requires an eligible tri:// provider for {nowServiceName}; no protocol fallback was sent." };
+                    if (requiredProtocol == DubboActuatorProtocolType.NativeDubbo)
+                    {
+                        return new DubboRequestResult()
+                        {
+                            QuerySuccess = false,
+                            ServiceElapsed = -1,
+                            ErrorMeaasge =
+                                $"[SendRequestAsync] overloaded method {nowServiceName}.{nowFuncName} " +
+                                "requires a dubbo:// provider. Dubbo 3.3 Triple HTTP/JSON cannot " +
+                                "reliably distinguish every Java overload; register a native Dubbo " +
+                                "provider or expose distinct REST mappings."
+                        };
+                    }
                     return new DubboRequestResult()
                     {
                         QuerySuccess = false,
                         ServiceElapsed = -1,
-                        ErrorMeaasge = tempErrorMes
+                        ErrorMeaasge = $"[SendRequestAsync] fail NoAvailableActuator in {nowServiceName}"
                     };
                 }
                 else
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _dubboDriverCollection.AddDubboServiceDriver(nowServiceName, serviceEndPointsInfo.EndPoints);
-                    return await QueryInternalAsync(funcEndPoint, req, invocation, cancellationToken).ConfigureAwait(false);
-                }
-            }
-            //没有获取到可用的DubboActuatorSuite，因为服务里的节点信息为空
-            else if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoActuatorInService)
-            {
-                //实际上是有watch会自动更新，这里主动更新一次可以兼容watch异常的情况（这里会触发同一个路径注册2个watch，不过重复的watch只会触发一次）
-                DubboServiceEndPointInfos serviceEndPointsInfo = await DiscoverProvidersAsync(nowServiceName)
-                    .WaitAsync(cancellationToken).ConfigureAwait(false);
-                string tempErrorMes = null;
-                if (serviceEndPointsInfo.ErrorInfo != null)
-                {
-                    tempErrorMes = $"[SendRequestAsync] GetSeviceProviderEndPoints fail {nowServiceName} -> {serviceEndPointsInfo.ErrorInfo}";
-                }
-                else if (serviceEndPointsInfo.EndPoints.Count > 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _dubboDriverCollection.AddDubboServiceDriver(nowServiceName, serviceEndPointsInfo.EndPoints);
-                    return await QueryInternalAsync(funcEndPoint, req, invocation, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    tempErrorMes = $"[SendRequestAsync] fail {nowServiceName} do not has any Provider";
-                }
-                MyLogger.LogWarning(tempErrorMes);
-                return new DubboRequestResult()
-                {
-                    QuerySuccess = false,
-                    ServiceElapsed = -1,
-                    ErrorMeaasge = tempErrorMes
-                };
-            }
-            //没有获取到可用的DubboActuatorSuite，因为没有可用的DubboActuatorSuite（比如配置的资源耗尽）
-            else if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoAvailableActuator)
-            {
-                if (_tripleWireMode == TripleWireMode.Hessian2Wrapper)
-                    return new DubboRequestResult { QuerySuccess = false, ServiceElapsed = -1,
-                        ErrorMeaasge = $"Binary Triple requires an eligible tri:// provider for {nowServiceName}; no protocol fallback was sent." };
-                if (requiredProtocol == DubboActuatorProtocolType.NativeDubbo)
                 {
                     return new DubboRequestResult()
                     {
                         QuerySuccess = false,
                         ServiceElapsed = -1,
-                        ErrorMeaasge =
-                            $"[SendRequestAsync] overloaded method {nowServiceName}.{nowFuncName} " +
-                            "requires a dubbo:// provider. Dubbo 3.3 Triple HTTP/JSON cannot " +
-                            "reliably distinguish every Java overload; register a native Dubbo " +
-                            "provider or expose distinct REST mappings."
+                        ErrorMeaasge = "Unkonw error"
                     };
                 }
-                return new DubboRequestResult()
-                {
-                    QuerySuccess = false,
-                    ServiceElapsed = -1,
-                    ErrorMeaasge = $"[SendRequestAsync] fail NoAvailableActuator in {nowServiceName}"
-                };
-            }
-            else
-            {
-                return new DubboRequestResult()
-                {
-                    QuerySuccess = false,
-                    ServiceElapsed = -1,
-                    ErrorMeaasge = "Unkonw error"
-                };
             }
         }
 
@@ -1174,13 +1192,26 @@ namespace DubboNet.Clients
         /// <returns></returns>
         internal async Task ReLoadDubboDriverCollection()
         {
-            if (_isInReLoadDubboDriverCollectionTask) return;
-            _isInReLoadDubboDriverCollectionTask = true;
-            foreach (DubboServiceDriver dubboServiceDriverItem in _dubboDriverCollection)
+            if (Interlocked.CompareExchange(ref _isInReLoadDubboDriverCollectionTask, 1, 0) != 0)
+                return;
+            try
             {
-                await ReflushProviderAsync(dubboServiceDriverItem.ServiceName);
+                foreach (DubboServiceDriver driver in _dubboDriverCollection)
+                {
+                    try
+                    {
+                        await ReflushProviderAsync(driver.ServiceName).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (!IsDisposed)
+                    {
+                        MyLogger.LogError($"[ReLoadDubboDriverCollection] {driver.ServiceName}: {error}");
+                    }
+                }
             }
-            _isInReLoadDubboDriverCollectionTask = false;
+            finally
+            {
+                Volatile.Write(ref _isInReLoadDubboDriverCollectionTask, 0);
+            }
         }
 
         /// <summary>
@@ -1188,85 +1219,164 @@ namespace DubboNet.Clients
         /// EN: Refreshes provider endpoints for a service.
         /// </summary>
         /// <param name="serviceName"></param>
-        /// <param name="isFullPath"></param>
         /// <returns></returns>
-        internal async Task<bool> ReflushProviderAsync(string serviceName ,bool isFullPath = false)
+        internal async Task<bool> ReflushProviderAsync(string serviceName)
         {
-            DubboServiceEndPointInfos serviceEndPointsInfo = await DiscoverProvidersAsync(serviceName,isFullPath);
-            if (serviceEndPointsInfo.ErrorInfo != null)
+            var discovery = await DiscoverAndApplyProvidersAsync(serviceName).ConfigureAwait(false);
+            ProviderRegistrySnapshot providerSnapshot = discovery.Snapshot;
+            if (discovery.Applied && !providerSnapshot.IsUsable)
             {
-                string unavailableServiceName = serviceName;
-                if (isFullPath
-                    && TryGetServiceNameFromProviderPath(serviceName, out string parsedServiceName))
-                {
-                    unavailableServiceName = parsedServiceName;
-                }
-                if (_dubboDriverCollection.HasServiceDriver(unavailableServiceName)
-                    && IsNoProviderError(serviceEndPointsInfo.ErrorInfo))
-                {
-                    bool changed = _dubboDriverCollection.AddDubboServiceDriver(
-                        unavailableServiceName,
-                        new List<DubboServiceEndPointInfo>());
-                    await _metadataManager.RefreshCachedServiceAsync(unavailableServiceName)
-                        .ConfigureAwait(false);
-                    return changed;
-                }
-                MyLogger.LogError($"[ReflushProviderByPathAsync] fail by {serviceName} : {serviceEndPointsInfo.ErrorInfo}");
+                MyLogger.LogError(
+                    $"[ReflushProviderByPathAsync] fail by {serviceName} : {providerSnapshot.ErrorInfo}");
                 return false;
             }
-            else
+            // A business lookup may already have superseded this snapshot and installed
+            // the replacement driver. This notification still invalidates its metadata.
+            await _metadataManager.RefreshCachedServiceAsync(serviceName).ConfigureAwait(false);
+            return discovery.Applied && discovery.Changed;
+        }
+
+        private async Task<(ProviderRegistrySnapshot Snapshot, bool Applied, bool Changed)>
+            DiscoverAndApplyProvidersAsync(string serviceName, CancellationToken cancellationToken = default)
+        {
+            ProviderSnapshotApplication application = BeginProviderSnapshotApplication(serviceName);
+            try
             {
-                string nowServiceName = serviceName;
-                if (isFullPath && !TryGetServiceNameFromProviderPath(serviceName, out nowServiceName))
-                {
-                    MyLogger.LogError($"[ReflushProviderByPathAsync] fail : {serviceName} is error path for Service");
-                    return false;
-                }
-                bool changed = _dubboDriverCollection.AddDubboServiceDriver(
-                    nowServiceName,
-                    serviceEndPointsInfo.EndPoints);
-                await _metadataManager.RefreshCachedServiceAsync(nowServiceName).ConfigureAwait(false);
-                return changed;
+                ProviderRegistrySnapshot snapshot = await DiscoverProvidersAsync(serviceName)
+                    .WaitAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                bool applied = TryApplyProviderSnapshot(serviceName, snapshot, application, out bool changed);
+                return (snapshot, applied, changed);
+            }
+            finally
+            {
+                EndProviderSnapshotApplication(serviceName, application);
             }
         }
 
-        private static bool IsNoProviderError(string errorInfo) =>
-            !string.IsNullOrWhiteSpace(errorInfo)
-            && (errorInfo.Contains("no provider", StringComparison.OrdinalIgnoreCase)
-                || errorInfo.Contains("no healthy provider", StringComparison.OrdinalIgnoreCase));
-
-        internal bool TryGetServiceNameFromProviderPath(string providerPath, out string serviceName)
+        private ProviderSnapshotApplication BeginProviderSnapshotApplication(string serviceName)
         {
-            ThrowIfDisposed();
-            return _providerDiscovery.TryGetServiceNameFromProviderPath(providerPath, out serviceName);
+            ProviderSnapshotApplication application;
+            lock (_providerSnapshotSequences)
+            {
+                ThrowIfDisposed();
+                if (!_providerSnapshotSequences.TryGetValue(serviceName, out application))
+                {
+                    application = new ProviderSnapshotApplication();
+                    _providerSnapshotSequences.Add(serviceName, application);
+                }
+                application.Readers++;
+            }
+            return application;
         }
 
-        private Task<DubboServiceEndPointInfos> DiscoverProvidersAsync(string serviceName, bool isFullPath = false)
+        private void EndProviderSnapshotApplication(string serviceName, ProviderSnapshotApplication application)
+        {
+            lock (_providerSnapshotSequences)
+            {
+                // No older application can arrive once every overlapping caller is done.
+                if (--application.Readers == 0)
+                    _providerSnapshotSequences.Remove(serviceName);
+                ReleaseUnusedProviderSubscription(serviceName);
+            }
+        }
+
+        private void ReleaseUnusedProviderSubscription(string serviceName)
+        {
+            // Serialize release with business acquisition and metadata lookup startup.
+            // Driver membership is a lock-free lookup; cleanup never constructs a driver.
+            lock (_providerSnapshotSequences)
+            {
+                if (IsDisposed || _providerSnapshotSequences.ContainsKey(serviceName)
+                    || _metadataProviderLookups.ContainsKey(serviceName)
+                    || _providerDiscovery.HasPendingLookup(serviceName)
+                    || HasServiceDriver(serviceName) || HasCachedMetadata(serviceName))
+                    return;
+                _providerDiscovery.ReleaseService(serviceName);
+            }
+        }
+
+        private bool TryApplyProviderSnapshot(
+            string serviceName, ProviderRegistrySnapshot snapshot,
+            ProviderSnapshotApplication application, out bool changed)
+        {
+            // Completion order belongs to discovery; scheduling a caller's continuation
+            // must not let an older result replace endpoints installed by a notification.
+            lock (application)
+            {
+                changed = false;
+                ThrowIfDisposed();
+                if (snapshot.DiscoverySequence < application.LatestSequence)
+                    return false;
+                // A failed read is not an authoritative routing update. It must not
+                // discard an overlapping usable snapshot that has yet to be applied.
+                if (!snapshot.IsUsable)
+                    return true;
+                application.LatestSequence = snapshot.DiscoverySequence;
+                if (snapshot.State == ProviderRegistrySnapshotState.Available)
+                    changed = _dubboDriverCollection.AddDubboServiceDriver(
+                        serviceName, new List<DubboServiceEndPointInfo>(snapshot.EndPoints));
+                else if (snapshot.State == ProviderRegistrySnapshotState.Empty
+                    && _dubboDriverCollection.HasServiceDriver(serviceName))
+                    changed = _dubboDriverCollection.AddDubboServiceDriver(
+                        serviceName, new List<DubboServiceEndPointInfo>());
+                return true;
+            }
+        }
+
+        private Task<ProviderRegistrySnapshot> DiscoverProvidersAsync(string serviceName)
         {
             ThrowIfDisposed();
-            return _providerDiscovery.GetProviderEndPointsAsync(serviceName, isFullPath);
+            return _providerDiscovery.GetProviderEndPointsAsync(serviceName);
         }
 
         private async Task<IReadOnlyList<DubboServiceEndPointInfo>>
             GetProviderEndPointsForMetadataAsync(string serviceName)
         {
-            DubboServiceEndPointInfos result =
-                await DiscoverProvidersAsync(serviceName).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(result.ErrorInfo))
+            lock (_providerSnapshotSequences)
             {
-                throw new DubboMetadataException(
-                    $"Can not discover providers for '{serviceName}': {result.ErrorInfo}");
+                // The metadata manager creates its cache entry before this resolver.
+                // Mark the acquisition while holding the cleanup guard, then release
+                // the guard before starting or joining the shared Lazy lookup.
+                ThrowIfDisposed();
+                _metadataProviderLookups.TryGetValue(serviceName, out int readers);
+                _metadataProviderLookups[serviceName] = readers + 1;
             }
-            return result.EndPoints;
+            try
+            {
+                ProviderRegistrySnapshot result = await DiscoverProvidersAsync(serviceName)
+                    .ConfigureAwait(false);
+                if (result.State != ProviderRegistrySnapshotState.Available || result.EndPoints.Count == 0)
+                {
+                    throw new DubboMetadataException(
+                        $"Can not discover providers for '{serviceName}': {result.ErrorInfo}");
+                }
+                return result.EndPoints;
+            }
+            finally
+            {
+                lock (_providerSnapshotSequences)
+                {
+                    if (--_metadataProviderLookups[serviceName] == 0)
+                        _metadataProviderLookups.Remove(serviceName);
+                    ReleaseUnusedProviderSubscription(serviceName);
+                }
+            }
         }
 
-        private async Task HandleNacosProviderChangedAsync(string serviceName)
+        private async Task HandleProviderRegistryChangedAsync(string serviceName)
         {
             if (IsDisposed || string.IsNullOrWhiteSpace(serviceName))
             {
                 return;
             }
-            if (HasServiceDriver(serviceName))
+            bool hasPendingApplication;
+            lock (_providerSnapshotSequences)
+                hasPendingApplication = _providerSnapshotSequences.ContainsKey(serviceName);
+            // The initial read can finish before its caller creates the driver.
+            // Refresh in that window too, so the notification advances the same
+            // sequence watermark and prevents the older snapshot from being installed.
+            if (hasPendingApplication || HasServiceDriver(serviceName))
             {
                 await ReflushProviderAsync(serviceName).ConfigureAwait(false);
             }
@@ -1403,6 +1513,8 @@ namespace DubboNet.Clients
                 else _ = _consumerRegistration?.ReleaseAsync();
                 _consumerRegistration = null;
                 _providerDiscovery?.Dispose();
+                lock (_providerSnapshotSequences)
+                    _providerSnapshotSequences.Clear();
                 _metadataManager?.Dispose();
                 _metadataManager = null;
                 if (_metadataRegistryHasSeparateReference)

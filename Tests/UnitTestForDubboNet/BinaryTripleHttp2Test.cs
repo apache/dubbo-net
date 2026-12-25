@@ -20,6 +20,8 @@ using DubboNet.Clients;
 using DubboNet.Clients.DataModle;
 using DubboNet.DubboService.DataModle;
 using DubboNet.Metadata;
+using DubboNet.Registry;
+using System.Reflection;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -36,7 +38,7 @@ namespace UnitTestForDubboNet;
 public sealed class BinaryTripleHttp2Collection { }
 
 [Collection("Binary Triple HTTP/2 runtime")]
-public class BinaryTripleHttp2Test
+public partial class BinaryTripleHttp2Test
 {
     public static IEnumerable<object[]> ParameterModes() =>
         Enum.GetValues<DubboClient.LoadBalanceMode>().SelectMany(mode =>
@@ -220,6 +222,108 @@ public class BinaryTripleHttp2Test
         var next = await client.QueryAsync<string>(BinaryTripleTransportTest.Invocation, CancellationToken.None);
         Assert.True(next.QuerySuccess, next.ErrorMeaasge);
         Assert.Equal("ok", next.ResultModle);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationWhileDiscoveringDoesNotCancelAnotherCall(bool hasEmptyDriver)
+    {
+        await using var server = await Server.StartAsync();
+        var adapter = new PendingProviderAdapter();
+        using var client = CreateDiscoveringClient(adapter, hasEmptyDriver);
+        using var caller = new CancellationTokenSource();
+        Task<DubboRequestResult> canceledCall = client.QueryAsync(BinaryTripleTransportTest.Invocation, caller.Token);
+        await adapter.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<DubboRequestResult> otherCall = client.QueryAsync(BinaryTripleTransportTest.Invocation);
+
+        try
+        {
+            caller.Cancel();
+            DubboRequestResult canceled = await canceledCall.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(canceled.QuerySuccess);
+            Assert.Contains("canceled by caller", canceled.ErrorMeaasge);
+            Assert.False(otherCall.IsCompleted);
+            Assert.Empty(server.Bodies);
+        }
+        finally
+        {
+            adapter.Complete(server.Port);
+        }
+
+        DubboRequestResult result = await otherCall.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(result.QuerySuccess, result.ErrorMeaasge);
+        Assert.Equal(1, adapter.Reads);
+        Assert.Single(server.Bodies);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiscoveredProviderKeepsCallerCancellationWhenDispatching(bool hasEmptyDriver)
+    {
+        await using var server = await Server.StartAsync();
+        var adapter = new PendingProviderAdapter();
+        using var client = CreateDiscoveringClient(adapter, hasEmptyDriver);
+        using var caller = new CancellationTokenSource();
+        var slow = BinaryTripleTransportTest.Invocation;
+        slow.Attachments = new Dictionary<string, string> { ["x-test-wait"] = "headers" };
+        Task<DubboRequestResult> pending = client.QueryAsync(slow, caller.Token);
+        await adapter.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        adapter.Complete(server.Port);
+        await server.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        caller.Cancel();
+        DubboRequestResult canceled = await pending.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.False(canceled.QuerySuccess);
+        Assert.Contains("canceled by caller", canceled.ErrorMeaasge);
+        Assert.True((await client.QueryAsync(BinaryTripleTransportTest.Invocation)).QuerySuccess);
+        Assert.Equal(1, adapter.Reads);
+    }
+
+    private static DubboClient CreateDiscoveringClient(PendingProviderAdapter adapter, bool hasEmptyDriver)
+    {
+        var client = new DubboClient("127.0.0.1:1", new DubboClient.DubboClientConf
+        {
+            TripleWireMode = TripleWireMode.Hessian2Wrapper,
+            DubboRequestTimeout = 15000
+        });
+        // Replace only the external registry; discovery, routing and HTTP/2 dispatch remain real.
+        FieldInfo field = typeof(DubboClient).GetField("_providerDiscovery",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        ((ProviderDiscovery)field.GetValue(client)!).Dispose();
+        field.SetValue(client, ProviderDiscovery.ForAdapter(adapter, _ => Task.CompletedTask));
+        if (hasEmptyDriver)
+        {
+            var drivers = (DubboDriverCollection)typeof(DubboClient).GetField("_dubboDriverCollection",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+            drivers.AddDubboServiceDriver("demo.Service", new List<DubboServiceEndPointInfo>());
+        }
+        return client;
+    }
+
+    private sealed class PendingProviderAdapter : IProviderRegistryAdapter
+    {
+        private readonly TaskCompletionSource<ProviderRegistrySnapshot> _snapshot =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Reads { get; private set; }
+
+        public Task<ProviderRegistrySnapshot> GetSnapshotAsync(string serviceName,
+            Func<ProviderRegistryChange, Task> onChanged)
+        {
+            Reads++;
+            Started.TrySetResult();
+            return _snapshot.Task;
+        }
+
+        internal void Complete(int port) => _snapshot.TrySetResult(new ProviderRegistrySnapshot(
+            "demo.Service",
+            new[] { DubboServiceEndPointInfo.GetDubboServiceEndPointInfo(new Uri(
+                $"tri://127.0.0.1:{port}/demo.Service?group=demo&version=1.0.0&timeout=15000")) },
+            ProviderRegistrySnapshotState.Available));
+
+        public void Dispose() => _snapshot.TrySetCanceled();
     }
 
     [Fact]
